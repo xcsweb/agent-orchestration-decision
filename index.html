@@ -573,6 +573,31 @@
     .callout strong { color: var(--accent); }
     .callout.green strong { color: var(--accent2); }
 
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      background: var(--bg2);
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      padding: 1px 5px;
+      white-space: nowrap;
+    }
+
+    .rule-code {
+      font-family: var(--mono);
+      font-size: 12.8px;
+      line-height: 1.8;
+      color: var(--ink);
+      background: var(--bg2);
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--accent2);
+      border-radius: 6px;
+      padding: 16px 18px;
+      margin: 14px 0 18px;
+      white-space: pre-wrap;
+      overflow-x: auto;
+    }
+
     .pos-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -814,7 +839,7 @@
       <div class="meta">
         <span>覆盖 8 种编排方式</span>
         <span>10 类任务</span>
-        <span>22 条证据</span>
+        <span>23 条证据</span>
       </div>
     </header>
 
@@ -838,8 +863,9 @@
       <a href="#agents-md">08 规范文件</a>
       <a href="#sampling">09 采样与验证器</a>
       <a href="#limits">10 多 Agent 边界</a>
-      <a href="#myths">11 拆穿三个说法</a>
-      <a href="#roi">12 落地顺序</a>
+      <a href="#concurrency">11 本机并发</a>
+      <a href="#myths">12 拆穿三个说法</a>
+      <a href="#roi">13 落地顺序</a>
     </nav>
 
     <section id="tree">
@@ -1436,9 +1462,124 @@
       <div class="callout"><strong>结论：</strong>多 agent 不是「更强」，是「用更多 token 换并行覆盖」。超出这个窄带，失败率和成本会一起上升。</div>
     </section>
 
+    <section id="concurrency">
+      <div class="sec-head">
+        <span class="num">11 / 本机</span>
+        <h2>多 Agent 并发跑，怎么不把本机拖死</h2>
+      </div>
+      <p class="section-lead">并行度一上去，先崩的往往不是模型，是本机：浏览器实例互相踢、两个构建同时写同一个目录、几棵进程树一起把内存吃光。这一节只讲真跑起来时，怎么不把自己拖死。</p>
+
+      <h3 class="subhead">调研结论：没有整机方案，只有零件</h3>
+      <p class="sec-note">把能想到的现成方案都过了一遍：没有一个能同时管住并发和内存，能用的都只是可拼装的零件。</p>
+
+      <div class="table-wrap">
+        <table class="wrap-table">
+          <thead>
+            <tr>
+              <th style="width:27%">现成方案</th>
+              <th style="width:31%">能管住的部分</th>
+              <th style="width:42%">不够的地方</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>官方 hooks</td>
+              <td>PreToolUse 的 deny 回调，能在工具调用前拦一刀</td>
+              <td>只提供「允许 / 拒绝」，没有并发控制，也没有内存控制；不能排队，也限不了资源。</td>
+            </tr>
+            <tr>
+              <td>现成的加锁项目</td>
+              <td>文件锁、进程互斥</td>
+              <td>绝大多数是 bash / POSIX 实现，Windows 上直接不可用。</td>
+            </tr>
+            <tr>
+              <td>Playwright <code>connectOverCDP</code></td>
+              <td>浏览器单实例共享，多个 agent 连同一个浏览器</td>
+              <td>解决「谁来开浏览器」，不控内存；页面或标签页失控时照样拖垮整机。</td>
+            </tr>
+            <tr>
+              <td>E2B / microsandbox</td>
+              <td>把执行搬进沙箱或微虚拟机</td>
+              <td>换的是隔离层，本机进程争抢还在；Daytona 已归档，这条路线本身也不稳。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout"><strong>结论：</strong>没有「装上就完事」的整机方案，只有三样零件：一个浏览器入口、一把文件锁、一顶内存帽。</div>
+
+      <h3 class="subhead">为什么纯规范或纯 skill 不够</h3>
+      <p>写在 AGENTS.md / CLAUDE.md 里的约定，拦不住进程：agent 可以照做，也可以不照做，异常路径更不会回去读文档。skill 只是把步骤教给它，真正起多少进程、占多少内存，仍由执行侧决定。</p>
+      <p>hook 看起来是硬拦截，但有两个硬伤：只在 Claude Code 的生命周期内生效，换成脚本、CI 或别的 agent 就绕开了；而且它只能判断「要调用哪个工具」，判断不了这一次调用真实会占多少内存、开多少进程。</p>
+      <div class="callout"><strong>结论：</strong>强制层必须是 agent 必然要调用的入口脚本——不管它用 bash、PowerShell 还是别的壳，起命令前都得先过这一层，才能在这里做排队、限流和兜底。</div>
+
+      <h3 class="subhead">三个关键机制</h3>
+      <div class="ladder">
+        <div class="step">
+          <div class="n">01</div>
+          <div>
+            <h3>单实例浏览器 + CDP 共用</h3>
+            <p>第一次调用时启动 Chromium 并记下调试端口，之后所有 agent 用 <code>connectOverCDP</code> 连同一个实例，各自开独立的 browser context。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="n">02</div>
+          <div>
+            <h3>重活文件锁串行</h3>
+            <p>构建、装依赖、全量测试共用一把文件锁；抢不到就排队，而不是同时改同一份 dist。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="n">03</div>
+          <div>
+            <h3>内存硬帽</h3>
+            <p>每条命令启动前设上限，后台看门狗按整棵进程树求和，超了连根杀掉，避免机器被拖进 swap。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap" style="margin-top:18px">
+        <table class="wrap-table">
+          <thead>
+            <tr>
+              <th style="width:34%">实测场景</th>
+              <th style="width:66%">结果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>两个 agent 共用浏览器</td><td>同一个 Chromium 实例，各自 browser context 隔离，登录态与缓存互不串；内存只付一份。</td></tr>
+            <tr><td>300MB 上限</td><td>超限后约 3 秒杀掉整棵进程树（含子进程），没有残留。</td></tr>
+            <tr><td>250MB 上限</td><td>Node 在分配阶段直接失败退出，机器保持响应，不会滑进 swap。</td></tr>
+            <tr><td>两个构建同时触发</td><td>第二个自动等文件锁，串行执行，没有同时写同一个输出目录。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 class="subhead">两个真实坑</h3>
+      <div class="myth-grid" style="grid-template-columns:repeat(2,1fr)">
+        <div class="myth">
+          <p class="claim"><span>坑 01</span>Job Object 是唯一的内核级硬帽，但罩不住 Chromium</p>
+          <p class="fact"><strong>事实：</strong>Windows 上只有 Job Object 能由内核直接执行内存上限；但 Chromium 的渲染进程会 breakaway 到自己的 Job，外层帽子覆盖不到它们——你以为限了 300MB，渲染进程还在外面吃。做法：别只靠 Job Object，用看门狗遍历进程树求和，超限整树杀。</p>
+        </div>
+        <div class="myth">
+          <p class="claim"><span>坑 02</span>工具调用一结束，常驻进程就被连根杀掉</p>
+          <p class="fact"><strong>事实：</strong>很多工具在调用返回时会杀掉整棵进程树，浏览器、本地服务、watch 进程活不过一次调用。做法：用 WMI 派生启动（<code>Win32_Process.Create</code>），让进程挂到别处、跨调用存活，同时记下 PID，退出时显式清理。</p>
+        </div>
+      </div>
+
+      <h3 class="subhead">可转交的规矩</h3>
+      <p class="sec-note">下面四条可以直接复制给别的 agent，作为它起任何命令前的约束。</p>
+      <pre class="rule-code">1. 浏览器只开一个：统一走 CDP 端口复用，禁止各自 launch；每个 agent 用独立 browser context。
+2. 重活先拿锁：构建、装依赖、全量测试共用一把文件锁，拿不到就排队，不并发。
+3. 所有命令戴内存帽：按整棵进程树求和计费，超过上限（如 300MB）整树杀掉，不留孤儿。
+4. 常驻进程用 WMI 派生：不随工具调用结束而死；用不到的立刻按 PID 关掉。</pre>
+
+      <div class="callout green"><strong>实现与踩坑记录：</strong>代码和实测脚本在 <a href="https://github.com/xcsweb/agent-resource-guard" target="_blank" rel="noopener">xcsweb/agent-resource-guard</a>（GitHub 私有仓库，需要开放访问才能查看）。<sup><a href="#cite-23">[23]</a></sup></div>
+    </section>
+
     <section id="myths">
       <div class="sec-head">
-        <span class="num">11 / 拆穿</span>
+        <span class="num">12 / 拆穿</span>
         <h2>三个被夸大的说法</h2>
       </div>
       <p class="section-lead">这三个案例最容易被拿来说「AI 已经能独立做完整产品」，但拆开看，都是「AI 做了很大一块 + 人类收尾」。</p>
@@ -1461,7 +1602,7 @@
 
     <section id="roi">
       <div class="sec-head">
-        <span class="num">12 / 顺序</span>
+        <span class="num">13 / 顺序</span>
         <h2>按 ROI 排序的落地顺序</h2>
       </div>
       <p class="section-lead">别从「上多 agent」开始。前三层没做好，第四层只会放大噪音。</p>
@@ -1591,6 +1732,10 @@
           <li id="cite-22">
             <span class="src-title">Sakana AI, The AI Scientist Generates its First Peer-Reviewed Scientific Publication (2025). One AI-generated workshop paper received an average score of 6.33 (ratings 6/7/6); the authors voluntarily withdrew it after acceptance.</span>
             <a class="src-url" href="https://sakana.ai/ai-scientist-first-publication/" target="_blank" rel="noopener">https://sakana.ai/ai-scientist-first-publication/</a>
+          </li>
+          <li id="cite-23">
+            <span class="src-title">xcsweb/agent-resource-guard（GitHub）。本机并发的三个机制——浏览器 CDP 单实例共用、重活文件锁串行、内存硬帽——以及两个坑（Chromium breakaway 绕过 Job Object；工具调用结束连带杀进程树）的实现与实测记录。当前为私有仓库，需要向维护者申请开放访问。</span>
+            <a class="src-url" href="https://github.com/xcsweb/agent-resource-guard" target="_blank" rel="noopener">https://github.com/xcsweb/agent-resource-guard</a>
           </li>
         </ol>
       </div>
